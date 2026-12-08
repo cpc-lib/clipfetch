@@ -86,16 +86,17 @@ const selected = computed(() => [...videoFormats.value, ...audioFormats.value].f
 
 // 可在线播放的容器格式（渐进式单文件、HLS 与 DASH 均在此范围）
 const PLAYABLE_EXT = new Set(['mp4', 'm4v', 'webm', 'mov', 'mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'wav', 'mpd', 'm3u8'])
-// YouTube 高清合并格式可由后端 merge 后在线播放，其他平台仍需下载
+// YouTube / Bilibili 高清合并格式可由后端 merge 后在线播放，其他平台仍需下载
 const isYouTube = computed(() => props.info.platform === 'YouTube')
+const canMergePlay = computed(() => isYouTube.value || props.info.platform === 'Bilibili')
 function canPlay(format) {
   if (!format || format.formatId === 'images') return false
-  if (format.needsMerge) return isYouTube.value
+  if (format.needsMerge) return canMergePlay.value
   return PLAYABLE_EXT.has((format.ext || '').toLowerCase())
 }
 const playBlockedReason = computed(() => {
   if (!selected.value) return ''
-  if (selected.value.needsMerge && !isYouTube.value) return '该清晰度需要音视频合并，暂不支持在线播放，请下载后观看'
+  if (selected.value.needsMerge && !canMergePlay.value) return '该清晰度需要音视频合并，暂不支持在线播放，请下载后观看'
   if (!canPlay(selected.value)) return '该格式暂不支持在线播放'
   return ''
 })
