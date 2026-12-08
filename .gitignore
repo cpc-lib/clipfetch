@@ -51,7 +51,6 @@ kugou-profile/
 tencent-profile/
 spankbang-profile/
 kubb-profile/
-viu-profile/
 
 # 本地数据库（SQLite）
 backend/data/
