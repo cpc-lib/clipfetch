@@ -1,0 +1,29 @@
+# 版本控制与本地环境
+.git
+.gitignore
+.env
+backend/.env
+**/*.iml
+.idea
+.vscode
+
+# 构建产物（镜像内会重新构建）
+**/target
+frontend/node_modules
+frontend/dist
+frontend/.vite
+
+# 运行期数据：不应进入镜像构建上下文
+downloads
+logs
+**/*.db
+**/*.db-journal
+**/*.sqlite
+infra/**/data
+infra/**/.certs
+**/*-profile/
+
+# 文档与计划
+docs
+*.md
+!README.md

@@ -1,0 +1,201 @@
+# ClipFetch 生产编排：前端 + 后端 + 基础组件（MySQL / Redis / Native v2 Worker / 证书）
+#
+# 用法：
+#   docker compose -f docker-compose-product.yml up -d --build
+#   访问 http://localhost:8088（可用 PRODUCT_WEB_PORT 覆盖）
+#
+# 与 infra/ 下开发编排的区别：
+#   - 不再依赖宿主机 Windows 绝对路径，数据全部走命名卷
+#   - MySQL/Redis/Worker 仅在内部网络暴露，后端通过服务名访问
+#   - 前端为 Nginx 托管的构建产物，/api 与 /ws 反代到 backend:8082
+#
+# 可选覆盖（写入根 .env 或 shell 环境变量）：
+#   PRODUCT_WEB_PORT        前端对外端口，默认 8088
+#   MYSQL_ROOT_PASSWORD     MySQL root 密码，默认 clipfetch-product
+#   JWT_SECRET              生产必须改为随机长字符串
+#   PRODUCT_PROXY_URL       出站代理（YouTube/X 等），如 http://host.docker.internal:10808
+#
+# 已知限制：
+#   - QQ音乐/酷狗/腾讯/酷播等 sidecar 依赖「系统 Chrome + 扫码登录」，容器内不带 Chrome，
+#     这些平台在纯容器部署下不可用；如需使用，请在宿主机单独启动 sidecar 并配置对应 *_SIDECAR_PORT/PROFILE_DIR。
+#   - qBittorrent(v0)、aMule(eD2k) 默认关闭，需要时用宿主服务并打开对应开关。
+
+name: clipfetch-product
+
+services:
+  # ---------------- 基础组件：MySQL ----------------
+  mysql:
+    image: mysql:8.4
+    container_name: clipfetch-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-clipfetch-product}
+      MYSQL_DATABASE: fvd
+    command: ["--sql-mode=STRICT_TRANS_TABLES", "--character-set-server=utf8mb4"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+    # 默认不对外暴露；宿主机需要直连排障时取消注释
+    # ports:
+    #   - "3306:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$${MYSQL_ROOT_PASSWORD} --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+
+  # ---------------- 基础组件：Redis（仅 Native v2 配额限流） ----------------
+  redis:
+    image: redis:7
+    container_name: clipfetch-redis
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ---------------- Native v2：TLS 证书生成 ----------------
+  certs:
+    build:
+      context: ./infra/native-v2
+      dockerfile: certs/Dockerfile
+    container_name: clipfetch-certs
+    volumes:
+      - nv2-certs:/certs
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /certs/ca.crt && test -f /certs/server.crt && test -f /certs/client.crt"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  # ---------------- Native v2：C++ libtorrent Worker（gRPC/TLS） ----------------
+  worker:
+    build:
+      context: ./infra/native-v2/native
+      dockerfile: Dockerfile
+    container_name: clipfetch-worker
+    restart: unless-stopped
+    environment:
+      MAGNET_V2_WORKER_ID: product-worker
+      MAGNET_V2_STORAGE_ROOT: /data/downloads/magnet-v2
+      MAGNET_V2_WORKER_LISTEN_ADDRESS: 0.0.0.0:50051
+      MAGNET_V2_WORKER_TLS_ENABLED: "true"
+      MAGNET_V2_WORKER_CA_CERT: /certs/ca.crt
+      MAGNET_V2_WORKER_SERVER_CERT: /certs/server.crt
+      MAGNET_V2_WORKER_SERVER_KEY: /certs/server.key
+      # 容器内网属于私网地址段，Worker 需允许
+      MAGNET_V2_BLOCK_PRIVATE_NETWORKS: "false"
+      MAGNET_V2_WORKER_DHT_ENABLED: "true"
+      MAGNET_V2_WORKER_UPLOAD_RATE_LIMIT_BPS: "0"
+      MAGNET_V2_WORKER_DOWNLOAD_RATE_LIMIT_BPS: "0"
+    volumes:
+      - nv2-certs:/certs:ro
+      # 与后端共享：后端需读取 Worker 落盘文件用于取流下载
+      - nv2-data:/data/downloads/magnet-v2
+      - nv2-locks:/locks
+    depends_on:
+      certs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 2 bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/50051'"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+      start_period: 10s
+
+  # ---------------- 后端 ----------------
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: clipfetch-backend
+    restart: unless-stopped
+    environment:
+      SERVER_PORT: "8082"
+      # 数据库
+      DB_DRIVER: com.mysql.cj.jdbc.Driver
+      DB_URL: jdbc:mysql://mysql:3306/fvd?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+      DB_USER: root
+      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:-clipfetch-product}
+      DB_POOL_MAX: "16"
+      DB_POOL_MIN: "4"
+      # JWT：生产必须替换
+      JWT_SECRET: ${JWT_SECRET:-please-change-me-to-a-random-long-secret}
+      # 工具链（镜像内路径）
+      YTDLP_PATH: /usr/local/bin/yt-dlp
+      FFMPEG_LOCATION: /usr/bin
+      ARIA2C_PATH: /usr/bin/aria2c
+      JS_RUNTIME_PATH: /usr/local/bin/deno
+      NODE_EXE: node
+      ARIA2C_CONNECTIONS: "16"
+      # 出站代理：容器内 127.0.0.1 指自身，宿主机代理请用 host.docker.internal
+      PROXY_URL: ${PRODUCT_PROXY_URL:-}
+      # 存储与日志
+      DOWNLOADS_DIR: /data/downloads/parser
+      LOGS_DIR: /data/logs
+      PLAY_MERGE_CACHE_DIR: /data/downloads/play-cache
+      # Native v2：对接同网络 Worker + Redis
+      MAGNET_V2_ENABLED: "true"
+      MAGNET_V2_STORAGE_ROOT: /data/downloads/magnet-v2
+      MAGNET_V2_WORKER_HOST: worker
+      MAGNET_V2_WORKER_PORT: "50051"
+      MAGNET_V2_WORKER_TLS_ENABLED: "true"
+      MAGNET_V2_WORKER_CA_CERT: /certs/ca.crt
+      MAGNET_V2_WORKER_CLIENT_CERT: /certs/client.crt
+      MAGNET_V2_WORKER_CLIENT_KEY: /certs/client.key
+      MAGNET_V2_REDIS_HOST: redis
+      MAGNET_V2_REDIS_PORT: "6379"
+      MAGNET_V2_BLOCK_PRIVATE_NETWORKS: "false"
+      # 依赖宿主机/额外服务的子系统默认关闭，避免健康检查误报
+      TORRENT_NATIVE_ENABLED: "false"
+      AMULE_ENABLED: "false"
+      FTP_ENABLED: "false"
+    volumes:
+      - app-data:/data
+      - nv2-certs:/certs:ro
+      - nv2-data:/data/downloads/magnet-v2
+    ports:
+      - "8082:8082"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8082/api/wallpaper > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 90s
+
+  # ---------------- 前端（Nginx 静态托管 + 反代） ----------------
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: clipfetch-frontend
+    restart: unless-stopped
+    ports:
+      - "${PRODUCT_WEB_PORT:-8088}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  mysql-data:
+  app-data:
+  nv2-certs:
+  nv2-data:
+  nv2-locks:
+
+networks:
+  default:
+    name: clipfetch-product
