@@ -50,9 +50,6 @@ export default defineConfig({
             if (id.includes('vue') || id.includes('vue-router')) {
               return 'vendor-vue'
             }
-            if (id.includes('axios')) {
-              return 'vendor-axios'
-            }
           }
         }
       }
