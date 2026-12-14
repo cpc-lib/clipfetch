@@ -338,44 +338,92 @@ public class DownloadService {
         if (userCookieContent != null && !userCookieContent.isBlank()) {
             tempCookie = ytDlp.materializeCookieFile(userCookieContent);
         }
-        List<String> cmd = ytDlp.buildDownloadCmd(url, formatId, pattern.toString(), tempCookie, extraYtdlpArgs);
+        try {
+            List<String> cmd = ytDlp.buildDownloadCmd(url, formatId, pattern.toString(), tempCookie, extraYtdlpArgs);
 
-        log.info("开始服务端下载: {} format={}", url, formatId);
-        log.info("yt-dlp 命令: {}", String.join(" ", cmd));
+            log.info("开始服务端下载: {} format={}", url, formatId);
+            log.info("yt-dlp 命令: {}", String.join(" ", cmd));
+            StringBuilder stderr = new StringBuilder();
+            int code = runYtdlpDownload(cmd, taskId, stderr);
+
+            // aria2c 多连接常被平台 CDN 拒绝（如 googlevideo 并发 Range 直接报错退出），
+            // 此时清掉半成品并改用 yt-dlp 原生下载器重试一次，避免整次下载白下
+            if (code != 0 && ytDlp.externalDownloaderEnabled()) {
+                log.warn("yt-dlp 外部下载器(aria2c)失败 (code {})，改用原生下载器重试: {}",
+                        code, abbrev(stderr.toString()));
+                cleanupPartialMedia(dir);
+                List<String> nativeArgs = new ArrayList<>(extraYtdlpArgs == null ? List.of() : extraYtdlpArgs);
+                nativeArgs.add("--downloader");
+                nativeArgs.add("native");
+                cmd = ytDlp.buildDownloadCmd(url, formatId, pattern.toString(), tempCookie, nativeArgs);
+                log.info("yt-dlp 命令(原生下载器重试): {}", String.join(" ", cmd));
+                stderr.setLength(0);
+                code = runYtdlpDownload(cmd, taskId, stderr);
+            }
+
+            if (code != 0) {
+                // 部分 HLS 源（如华视影院部分剧集）TS 的 PMT 声明了音轨但全片无音频包（sample_rate=0/0 channels），
+                // 或音频起始晚于 ffmpeg 默认探测窗口，导致 yt-dlp FixupM3u8PP 封装失败但原始分片已完整落盘；
+                // 这里对已落盘的原始文件尝试 ffmpeg 渐进兜底封装，避免整集白下。
+                if (stderr.toString().contains("Postprocessing: Conversion failed!")) {
+                    Path recovered = recoverPostprocessFailure(dir);
+                    if (recovered != null) {
+                        return recovered;
+                    }
+                }
+                log.warn("yt-dlp 下载失败 (code {}): {}", code, stderr);
+                progress.sendError(taskId, "下载失败，该格式可能暂不可用，请尝试其他清晰度");
+                throw new BusinessException("下载失败，该格式可能暂不可用，请尝试其他清晰度");
+            }
+
+            try (Stream<Path> list = Files.list(dir)) {
+                return list.filter(p -> p.getFileName().toString().startsWith("video."))
+                        .filter(p -> !p.getFileName().toString().endsWith(".part"))
+                        .max(Comparator.comparingLong(DownloadService::sizeOf))
+                        .orElseThrow(() -> new BusinessException("下载失败：未生成文件"));
+            }
+        } finally {
+            if (tempCookie != null) {
+                try { Files.deleteIfExists(tempCookie); } catch (IOException ignored) {}
+            }
+        }
+    }
+
+    /**
+     * 执行一次 yt-dlp 下载子进程，进度行交给 WebSocket 推送，stderr 汇总返回退出码。
+     */
+    private int runYtdlpDownload(List<String> cmd, String taskId, StringBuilder stderr)
+            throws IOException, InterruptedException {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(false);
         ytDlp.enhanceEnvironment(pb);
         Process process = pb.start();
-        StringBuilder stderr = new StringBuilder();
         Thread outThread = drainProgress(process.getInputStream(), taskId);
         Thread errThread = drain(process.getErrorStream(), stderr);
         int code = process.waitFor();
         outThread.join(3000);
         errThread.join(3000);
-        if (tempCookie != null) {
-            try { Files.deleteIfExists(tempCookie); } catch (IOException ignored) {}
-        }
-        if (code != 0) {
-            // 部分 HLS 源（如华视影院部分剧集）TS 的 PMT 声明了音轨但全片无音频包（sample_rate=0/0 channels），
-            // 或音频起始晚于 ffmpeg 默认探测窗口，导致 yt-dlp FixupM3u8PP 封装失败但原始分片已完整落盘；
-            // 这里对已落盘的原始文件尝试 ffmpeg 渐进兜底封装，避免整集白下。
-            if (stderr.toString().contains("Postprocessing: Conversion failed!")) {
-                Path recovered = recoverPostprocessFailure(dir);
-                if (recovered != null) {
-                    return recovered;
-                }
-            }
-            log.warn("yt-dlp 下载失败 (code {}): {}", code, stderr);
-            progress.sendError(taskId, "下载失败，该格式可能暂不可用，请尝试其他清晰度");
-            throw new BusinessException("下载失败，该格式可能暂不可用，请尝试其他清晰度");
-        }
+        return code;
+    }
 
+    /**
+     * 清掉上一次失败残留的半成品：--no-part 直接写目标文件，
+     * 不清理会被下一次下载当成「已存在」而跳过，最终合并出残缺视频。
+     */
+    private void cleanupPartialMedia(Path dir) {
         try (Stream<Path> list = Files.list(dir)) {
-            return list.filter(p -> p.getFileName().toString().startsWith("video."))
-                    .filter(p -> !p.getFileName().toString().endsWith(".part"))
-                    .max(Comparator.comparingLong(DownloadService::sizeOf))
-                    .orElseThrow(() -> new BusinessException("下载失败：未生成文件"));
+            list.filter(p -> p.getFileName().toString().startsWith("video."))
+                    .forEach(p -> {
+                        try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                    });
+        } catch (IOException ignored) {
         }
+    }
+
+    /** 截断过长的子进程错误输出，避免单行日志过长 */
+    private static String abbrev(String text) {
+        String s = text == null ? "" : text.strip();
+        return s.length() <= 600 ? s : s.substring(0, 600) + "…";
     }
 
     /**

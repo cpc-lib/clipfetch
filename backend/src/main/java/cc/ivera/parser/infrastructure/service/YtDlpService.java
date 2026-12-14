@@ -535,6 +535,13 @@ public class YtDlpService {
     }
 
     /**
+     * 外部下载器（aria2c）是否可用：供 DownloadService 在其失败时决定是否用原生下载器兜底重试。
+     */
+    public boolean externalDownloaderEnabled() {
+        return resolveExecutable(aria2cPath, "aria2c.exe") != null;
+    }
+
+    /**
      * 供 DownloadService 给子进程注入 deno/aria2c 所在目录
      */
     public void enhanceEnvironment(ProcessBuilder pb) {

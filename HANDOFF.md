@@ -2,39 +2,41 @@
 
 ## 本轮目标
 
-为 ClipFetch 增加前端、后端和基础组件的生产 Compose 编排，整理 Linux 软件部署文档，评估最低成本云服务器，并按用户要求准备一次集中提交。
+修复服务端下载 YouTube 时 yt-dlp 报 `ERROR: aria2c exited with code 1`、整次下载失败的问题（上一轮已完成主按钮 `.btn-primary` 白字不可见的修复，见文末「上一轮」）。
+
+## 定位过程与结论
+
+- 失败链路：`DownloadService.downloadVideoToFile` → `YtDlpService.buildDownloadCmd` 默认挂 aria2c 多连接（`-x 16 -s 16 -k 8M`），aria2c 非 0 退出时 yt-dlp 只抛 `ERROR: aria2c exited with code N`，整次下载直接失败。
+- 该问题无法在本机完整复现：无 cookie 时 YouTube 直接返回 bot 校验，无法拿到用户那次真实的 googlevideo 直链。
+- 用「真实 aria2c + 非法参数」构造同类失败做了对照实验，确认了两点事实：
+  1. aria2c 失败时 yt-dlp 的报错签名就是 `ERROR: aria2c exited with code N`（实验里是 28），退出码 1；
+  2. 在命令末尾追加 `--downloader native` 能覆盖前面的 `--downloader <aria2c 全路径>`，同一条链接改用 yt-dlp 原生下载器后成功（exit 0），说明兜底重试方案可行。
 
 ## 实际改动文件
 
-- 新增 `docker-compose-product.yml`：编排 MySQL 8.4、Redis 7、Native v2 证书、C++ Worker、Java 后端和 Nginx 前端；默认前端端口 8082 之外的 Web 入口为 8088，后端容器端口仍为 8082。
-- 新增 `backend/Dockerfile`：Maven 多模块构建，JRE 21 运行镜像，安装 FFmpeg、aria2、yt-dlp、Deno、Node.js 和 tini。
-- 新增 `frontend/Dockerfile`：Node 20 构建 Vue SPA，Nginx Alpine 托管。
-- 新增 `frontend/nginx-product.conf`：同源反代 `/api`、`/ws`，SPA 回退、静态缓存、长超时与流式响应配置。
-- 新增 `.dockerignore`：排除环境密钥、构建产物、下载数据、日志、证书和 sidecar 登录态等构建上下文内容。
-- 新增 `deploy/README.md`：Linux 软件版本和下载地址、Compose 与手工安装步骤、工具路径、Nginx 调整、验证命令与部署边界。
-- 更新 `HANDOFF.md`：记录本轮改动、验证和服务器评估。
-- `deploy/README.md` 受 `.gitignore` 的 `deploy/` 规则影响，提交时只显式加入该文档，不加入同目录的 Windows 二进制和运行环境。
+- `backend/.../parser/application/DownloadService.java`
+  - 抽出 `runYtdlpDownload`（一次子进程执行 + stderr 汇总）、`cleanupPartialMedia`（清掉 `--no-part` 留下的半成品，避免重试时被当成已下载而拼出残缺视频）、`abbrev`（截断日志）。
+  - `downloadVideoToFile`：首次失败且配置了 aria2c 时，清理半成品并用 `--downloader native` 重试一次，仍失败才走原有后处理兜底/报错；cookie 临时文件的删除移入 `finally`，覆盖重试与异常路径。
+- `backend/.../parser/infrastructure/service/YtDlpService.java`
+  - 新增 `externalDownloaderEnabled()`（aria2c 是否可解析到），供上述重试判断。
 
 ## 验证命令与真实结果
 
-- `docker compose -f docker-compose-product.yml config -q` -> Exit Code 0，配置语法与服务依赖通过 Compose 解析校验。
-- 逐文件读取 Compose、两个 Dockerfile、Nginx 配置和 `.dockerignore`，确认待提交内容不包含 `.env` 真实值、cookies 或用户登录态。
-- `deploy/README.md` 首三字节不是 BOM，`Format-Hex` 检查通过；`git diff --check -- deploy/README.md` -> Exit Code 0。
-- 本轮没有执行 `docker compose up -d --build`，因此镜像构建、容器健康状态和端到端功能均未验证。
-- 本轮没有因新增部署文件而重复执行 Maven 或前端本地构建；不能据此宣称生产就绪。
-
-## 最低成本服务器评估
-
-- 截图中的 35/40 元档分别只有 0.5/1 GiB 内存，无法运行当前全栈。
-- 45 元的 2 vCPU、2 GiB 档只适合裁剪服务后的实验部署，不推荐当前 Compose 原样运行。
-- 最低推荐为 70 元/月的 2 vCPU、4 GiB、50 GiB，首次构建建议配置约 4 GiB swap 降低 OOM 概率。
-- 220 元/月的 4 vCPU、8 GiB 档适合多人并发和频繁构建，不是个人轻量部署的最低成本选择。
-- 50 GiB 系统盘不应视为媒体库容量；200 Mbps 为峰值带宽，实际流量与限速规则以购买页为准。
+- `cd backend; mvn -q clean compile -DskipTests` → Exit Code 0。
+- 对照实验（真实 yt-dlp 2026.11.23 + aria2c 1.37.0，测试链接 `https://www.w3schools.com/html/mov_bbb.mp4`）：
+  - `--downloader <aria2c 全路径> --downloader-args "aria2c:...--no-such-option-xyz"` → `ERROR: aria2c exited with code 28`，exit 1（复现同类失败签名）；
+  - 同参数末尾追加 `--downloader native` → 原生下载器完成，exit 0，文件 788493 字节。
+- 另测 `aria2c -x 16 -s 16 -k 8M --file-allocation=none ...` 直连普通 HTTPS 资源 → exit 0，说明 aria2c 本身与本机证书/网络无问题，失败与具体平台直链有关。
 
 ## 遗留事项与未验证边界
 
-- 完整生产镜像尚未构建，首次部署必须检查 `docker compose ... ps` 和容器日志。
-- 纯容器部署不包含依赖系统 Chrome 与扫码登录的 QQ音乐、酷狗、腾讯、酷播等 sidecar。
-- qBittorrent v0、aMule 和 FTP 默认关闭，需要时应单独部署对应服务并调整配置。
-- FFmpeg Linux 下载地址为 BtbN 最新静态构建，不保证与 Windows 随包快照一致；aria2 的 apt 版本不保证严格为 1.37.0。
-- 本次仅按用户要求创建本地提交，不推送远端。
+- aria2c 自身的错误输出被 yt-dlp 吞掉（stderr 只有空行 + yt-dlp 的 ERROR 行），**根因仍未确证**，只能确认「aria2c 在该 googlevideo 直链上非 0 退出」；兜底后用户可下载成功，但会退回单连接（速度可能下降）。
+- 未做端到端验证：需要登录 cookie 才能复现该视频下载，本机无凭据，实际效果需用户重试一次确认。
+- 在线播放的 merge 路径（`YtDlpService.mergeToFile`）同样默认挂 aria2c，本轮未加同类兜底，若该路径也报 aria2c 失败需按相同思路补。
+- **后端必须重启才生效**：当前 8082 是 IDEA 调试会话（classpath 指向 `backend/target/classes`），`mvn clean compile` 已刷新 class，需在 IDEA 里 Rerun 一次。
+- 未提交 commit。
+
+## 上一轮（已完成）
+
+- `frontend/src/style.css`：`.btn-primary` 改为纯色兜底 `background-color: #EC4899` + 显式 `linear-gradient`，不再依赖 `--tw-gradient-*` 变量链，修复主按钮白底白字不可见。
+- 前端 dev 服务重启于 5173，全新 Chrome profile 强刷验证：主按钮为粉紫渐变、白字可见。
