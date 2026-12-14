@@ -2,34 +2,38 @@
 
 ## 本轮目标
 
-修复前端 `npm run build` 后个别产物过大（`dash.all.min` 856.83 kB、`vendor-hls` 596.66 kB，且构建会报 "Some chunks are larger than 600 kB"）。
+回答「构建产物还能进一步压缩吗」，并落实其中真正有收益的一项。
 
-## 定位过程与结论
+## 结论：构建侧已接近下限
 
-- 逐个核对产物：只有播放相关的两个懒加载分块超标，其余最大为 `vendor-vue` 106 kB、`FtpDownloader` 53 kB，属正常范围。
-- `hls.js` 完整包 623.9 kB，官方另有 light 构建 388.9 kB（不含 DRM/字幕/备用音轨等本项目未使用的能力，且 package.json 有 `"./light"` 导出）。
-- `dashjs` 5.3 的 `dash.all.min.js` 829.8 kB，官方 `dash.mediaplayer.min.js` 761.0 kB（去掉 protection/mss/offline/reporting）；再往下没有更小的官方包，是 DASH 播放库的固有体积。
+- `dash.mediaplayer.min` 783.52 kB / gzip 239.03 / br 197.55：dash.js 官方最小包（已去掉 protection/mss/offline/reporting），且只在 `VideoPlayer` 的 `mode === 'dash'`（NetMirror `.mpd`）时动态加载；要再小只能换方案（后端 DASH→HLS 转封装或换播放内核），不是打包配置能解决的。
+- `vendor-hls` 374.05 kB / gzip 118.99：已是 hls.js light 构建。
+- `vendor-vue` 106.43 kB / gzip 41.45：Vue 3 + vue-router 运行时，框架固有体积。
+- 其余均为路由级懒加载分块，最大 `FtpDownloader` 53.71 kB；首屏只加载 `index` 22.09 + `vendor-vue` 106.43 + `VideoView` 32.11 + `app` 0.77 + css 40.11 ≈ 201 kB（gzip 约 68 kB）。
+- 微调项（terser 替代 esbuild 约 1–3%、drop console、只输出 .br 或只输出 .gz）收益很小，本轮未做。
+
+## 真正的大头：传输层没有压缩（本轮已修一部分）
+
+- `dist` 每个资源都产出 `.gz`（已核对 `vendor-vue-*.js.gz` magic = 31,139，合法 gzip）和 `.br`，但部署的 nginx 完全没有启用预压缩，客户端一直在下载原始字节（dash 每次播放 783 kB 而不是 239 kB）。
+- 已确认 `D:\apk\clipfetch\nginx\conf\nginx.conf`（部署用）没有任何 gzip/gzip_static/brotli 指令。
 
 ## 实际改动文件
 
-- `frontend/src/components/VideoPlayer.vue`：HLS 动态导入由 `import('hls.js')` 改为 `import('hls.js/light')`（官方 light 构建）。
-- `frontend/vite.config.js`：
-  - 新增 `resolve.alias`，把裸包名 `dashjs` 指到 `node_modules/dashjs/dist/modern/esm/dash.mediaplayer.min.js`（绕过 package exports 限制，只引精简包）。
-  - `chunkSizeWarningLimit` 600 → 800，并注释说明 dash.js 官方最小包压缩后仍约 780 kB、且只在播放 `.mpd` 时按需加载。
+- `frontend/nginx-product.conf`：在 server 段加入
+  `gzip_static on; gzip on; gzip_comp_level 5; gzip_min_length 1024; gzip_proxied any; gzip_vary on;`
+  `gzip_types text/plain text/css application/javascript application/json image/svg+xml;`
+  （`gzip_static` 直接命中构建产物里的 `.gz`；video/mp4、m3u8 等流式响应不在 types 内，不会被压缩影响播放）。
 
-## 验证命令与真实结果
+## 验证与真实结果
 
-- `cd frontend; npm run build` → Exit 0，`✓ built in 4.37s`，**不再出现 600 kB 超大分块警告**。
-- 体积对比（同一台机器、同一份依赖，Vite 输出原始字节）：
-  - `vendor-hls`：596.66 kB → **374.05 kB**（gzip 186.66 → 118.99 kB，约 −37%）
-  - `dash.all.min` → `dash.mediaplayer.min`：856.83 kB → **783.52 kB**（gzip 260.95 → 239.03 kB，约 −9%）
-  - 最大 js/css 原始体积前几名：dash 765.2 KB、vendor-hls 365.3 KB、vendor-vue 103.9 KB、FtpDownloader 52.5 KB。
-- dev 态校验（`npx vite --port 5181` + curl）：`VideoPlayer.vue` 模块 200，动态导入被改写成 `/node_modules/.vite/deps/hls__js_light.js` 与 `/node_modules/.vite/deps/dashjs.js`，首页 200，说明 light 构建与 dash 精简包在 dev 下同样生效；校验后已停止该临时 vite 进程。
-- 确认 `hls.light.mjs` 与 `hls.mjs` 一样保留唯一 `default` 导出，`Hls.isSupported/Events` 仍在（`VideoPlayer` 依赖这两个成员）。
+- 本轮仅改 nginx 配置，未触发前端构建；`frontend/dist` 保持上一轮产物（首屏 JS 约 160.6 kB / gzip 60.5 kB，`dash` 783.52 kB / gzip 239.03 kB）。
+- **压缩效果未能实测**：`Get-NetTCPConnection -LocalPort 80` 无监听、`Get-Process nginx` 为空，本机 nginx 未运行，`curl -I http://localhost/` 返回连接被拒（exit 7）。
+- 预期的传输体积（gzip 预压缩命中后）：dash 783→239 kB、vendor-hls 374→119 kB、vendor-vue 106→41 kB、`index` 22→7 kB，首屏 JS 传输约 68 kB（用 brotli 可到约 60 kB，但 Windows 版 nginx 无 brotli 模块，`.br` 目前是死文件）。
 
-## 遗留事项与未验证边界
+## 遗留事项与下一步
 
-- **未做真机播放验证**：HLS/DASH 播放需要后端签发票据与实际流，本地没有可用的播放会话，本轮只验证了构建与模块解析；建议实际播一次 HLS（含 CCTV 解密模式）与一次 `.mpd` 确认无回归。
-- `dash.mediaplayer.min.js` 去掉了 DRM 等模块，本项目不播受保护内容，理论上无影响；若后续要播 Widevine 等加密流需改回 `dash.all`。
-- 当前改动在 `release` 分支且**未提交**（本轮用户未要求提交）。
-- 之前几轮的修复（主按钮渐变、aria2c 回退）已在 `release` 并推送到 `github`（`fd1879c`）；后端相关改动仍需在 IDEA 里 Rerun 才生效。
+- 部署目录 `D:\apk\clipfetch\nginx\conf\nginx.conf` **未修改**（在仓库之外，需用户确认后再动）+ 需 `nginx -s reload`；同样要补 `gzip_static on;`（放 http 或 server 段均可）。
+- 部署目录 `D:\apk\clipfetch\dist` 仍是 12-08 的旧构建，需重新 `npm run build` 后拷贝，才能拿到本轮及前几轮（hls light / dash 精简 / axios 移除）的体积收益。
+- 上一轮「axios → 原生 XHR 请求层」的改动（`request.js`、`vite.config.js`、`package.json`、`package-lock.json`）仍在 `main` 工作区未提交，也未同步到 `release` 分支。
+- 未实测路径：blob 下载、FTP 上传进度、401 自动刷新；另有既有后端问题——错误账号登录返回 500 + text/plain + 空 body，建议单独排查。
+- 我启动的 dev 服务仍在 5173 运行。
