@@ -13,7 +13,11 @@ body {
 
 /* 统一主按钮：胶囊形，樱花粉渐变 */
 .btn-primary {
-  @apply inline-flex items-center justify-center gap-2 rounded-full bg-gradient-to-r from-[#EC4899] to-[#C084FC] px-6 py-2.5 text-sm font-medium text-white shadow-[0_4px_14px_rgba(236,72,153,0.35)] transition hover:shadow-[0_6px_20px_rgba(236,72,153,0.45)] hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-60;
+  @apply inline-flex items-center justify-center gap-2 rounded-full px-6 py-2.5 text-sm font-medium text-white shadow-[0_4px_14px_rgba(236,72,153,0.35)] transition hover:shadow-[0_6px_20px_rgba(236,72,153,0.45)] hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-60;
+  /* 底色兜底 + 显式渐变：不依赖 Tailwind 的 --tw-gradient-* 变量链，
+     避免渐变失效时白字落在白底上导致按钮文字不可见 */
+  background-color: #EC4899;
+  background-image: linear-gradient(to right, #EC4899 0%, #C084FC 100%);
 }
 
 .btn-ghost {
