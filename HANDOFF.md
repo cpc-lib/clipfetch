@@ -23,17 +23,25 @@
   `gzip_static on; gzip on; gzip_comp_level 5; gzip_min_length 1024; gzip_proxied any; gzip_vary on;`
   `gzip_types text/plain text/css application/javascript application/json image/svg+xml;`
   （`gzip_static` 直接命中构建产物里的 `.gz`；video/mp4、m3u8 等流式响应不在 types 内，不会被压缩影响播放）。
+- 新增 `frontend/nginx.conf`：Windows 打包部署用的完整配置（事件/http/server 全段），与 Docker 用的 `nginx-product.conf` 并存、互不替代（`frontend/Dockerfile` 仍 COPY `nginx-product.conf`）：
+  - `gzip_static on;` + `gzip on;`（types 同上）；
+  - `/api/` 反代（`proxy_buffering off`、`proxy_request_buffering off`、`client_max_body_size 0`、超时 3600s）、`/ws` WebSocket 升级、SPA 回退、50x 页；
+  - `/assets/` 用单条 `Cache-Control: public, max-age=2592000, immutable`（改掉旧配置 `expires` + `add_header` 重复下发），`index.html` 为 `no-cache`；
+  - 后端地址收敛为 `upstream clipfetch_backend { server 127.0.0.1:8082; }`，注释说明部署目录旧配置里写的是 8081，只需改这一处。
 
 ## 验证与真实结果
 
 - 本轮仅改 nginx 配置，未触发前端构建；`frontend/dist` 保持上一轮产物（首屏 JS 约 160.6 kB / gzip 60.5 kB，`dash` 783.52 kB / gzip 239.03 kB）。
-- **压缩效果未能实测**：`Get-NetTCPConnection -LocalPort 80` 无监听、`Get-Process nginx` 为空，本机 nginx 未运行，`curl -I http://localhost/` 返回连接被拒（exit 7）。
-- 预期的传输体积（gzip 预压缩命中后）：dash 783→239 kB、vendor-hls 374→119 kB、vendor-vue 106→41 kB、`index` 22→7 kB，首屏 JS 传输约 68 kB（用 brotli 可到约 60 kB，但 Windows 版 nginx 无 brotli 模块，`.br` 目前是死文件）。
+- 用部署自带 `D:\apk\clipfetch\nginx\nginx.exe`（nginx/1.30.5，`-V` 确认含 `--http_gzip_static_module`、无 brotli）在临时前缀 `%TEMP%\cfdeploy` 下实测 `frontend/nginx.conf`：
+  - `nginx -t -p <prefix> -c conf/nginx.conf` → **syntax is ok / test is successful**（Exit 0）；
+  - 真实启动后 `curl -H "Accept-Encoding: gzip" /assets/probe.js` → `200`、`Content-Encoding: gzip`、`Content-Length: 71`（原始 4200 字节），`Cache-Control: public, max-age=2592000, immutable` 只有一条；
+  - `curl /index.html` → `Cache-Control: no-cache`；验证后已 `nginx -s stop`，端口 80 无监听、无进程残留。
+- 未实测：真实 `dist` 下的压缩命中（探针文件替代）、`/api/` 与 `/ws` 反代（本机后端未运行）。
 
 ## 遗留事项与下一步
 
-- 部署目录 `D:\apk\clipfetch\nginx\conf\nginx.conf` **未修改**（在仓库之外，需用户确认后再动）+ 需 `nginx -s reload`；同样要补 `gzip_static on;`（放 http 或 server 段均可）。
-- 部署目录 `D:\apk\clipfetch\dist` 仍是 12-08 的旧构建，需重新 `npm run build` 后拷贝，才能拿到本轮及前几轮（hls light / dash 精简 / axios 移除）的体积收益。
-- 上一轮「axios → 原生 XHR 请求层」的改动（`request.js`、`vite.config.js`、`package.json`、`package-lock.json`）仍在 `main` 工作区未提交，也未同步到 `release` 分支。
+- 部署目录 `D:\apk\clipfetch\nginx\conf\nginx.conf` **未修改**（在仓库之外，需用户确认后再动），落地方式：拷 `frontend/nginx.conf` 覆盖 → 确认 upstream 端口（8082/8081）→ `nginx -t` → `nginx -s reload`。
+- 部署目录 `D:\apk\clipfetch\dist` 仍是旧构建，需重新 `npm run build` 后拷贝，才能拿到本轮及前几轮（hls light / dash 精简 / axios 移除）的体积收益。
+- 分支现状：`main` 有 axios 移除（`0776235`）与 `nginx-product.conf` 预压缩（`246be8e`）；`release` 有 hls/dash 精简（`6181e90`）与 `frontend/nginx.conf`（`fed7fc6`），但**没有** axios 移除。需要时把 `0776235` cherry-pick 到 `release`。
 - 未实测路径：blob 下载、FTP 上传进度、401 自动刷新；另有既有后端问题——错误账号登录返回 500 + text/plain + 空 body，建议单独排查。
 - 我启动的 dev 服务仍在 5173 运行。
