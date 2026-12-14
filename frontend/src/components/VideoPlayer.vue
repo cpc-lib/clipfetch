@@ -253,7 +253,8 @@ async function setup() {
     return
   }
   try {
-    const { default: Hls } = await import('hls.js')
+    // 用 hls.js 的 light 构建：不含 DRM/字幕/备用音轨等本项目用不到的能力，体积比完整包小约 40%
+    const { default: Hls } = await import('hls.js/light')
     if (!Hls.isSupported()) {
       loading.value = false
       errorText.value = '当前浏览器不支持 HLS 播放'

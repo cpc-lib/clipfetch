@@ -2,41 +2,34 @@
 
 ## 本轮目标
 
-修复服务端下载 YouTube 时 yt-dlp 报 `ERROR: aria2c exited with code 1`、整次下载失败的问题（上一轮已完成主按钮 `.btn-primary` 白字不可见的修复，见文末「上一轮」）。
+修复前端 `npm run build` 后个别产物过大（`dash.all.min` 856.83 kB、`vendor-hls` 596.66 kB，且构建会报 "Some chunks are larger than 600 kB"）。
 
 ## 定位过程与结论
 
-- 失败链路：`DownloadService.downloadVideoToFile` → `YtDlpService.buildDownloadCmd` 默认挂 aria2c 多连接（`-x 16 -s 16 -k 8M`），aria2c 非 0 退出时 yt-dlp 只抛 `ERROR: aria2c exited with code N`，整次下载直接失败。
-- 该问题无法在本机完整复现：无 cookie 时 YouTube 直接返回 bot 校验，无法拿到用户那次真实的 googlevideo 直链。
-- 用「真实 aria2c + 非法参数」构造同类失败做了对照实验，确认了两点事实：
-  1. aria2c 失败时 yt-dlp 的报错签名就是 `ERROR: aria2c exited with code N`（实验里是 28），退出码 1；
-  2. 在命令末尾追加 `--downloader native` 能覆盖前面的 `--downloader <aria2c 全路径>`，同一条链接改用 yt-dlp 原生下载器后成功（exit 0），说明兜底重试方案可行。
+- 逐个核对产物：只有播放相关的两个懒加载分块超标，其余最大为 `vendor-vue` 106 kB、`FtpDownloader` 53 kB，属正常范围。
+- `hls.js` 完整包 623.9 kB，官方另有 light 构建 388.9 kB（不含 DRM/字幕/备用音轨等本项目未使用的能力，且 package.json 有 `"./light"` 导出）。
+- `dashjs` 5.3 的 `dash.all.min.js` 829.8 kB，官方 `dash.mediaplayer.min.js` 761.0 kB（去掉 protection/mss/offline/reporting）；再往下没有更小的官方包，是 DASH 播放库的固有体积。
 
 ## 实际改动文件
 
-- `backend/.../parser/application/DownloadService.java`
-  - 抽出 `runYtdlpDownload`（一次子进程执行 + stderr 汇总）、`cleanupPartialMedia`（清掉 `--no-part` 留下的半成品，避免重试时被当成已下载而拼出残缺视频）、`abbrev`（截断日志）。
-  - `downloadVideoToFile`：首次失败且配置了 aria2c 时，清理半成品并用 `--downloader native` 重试一次，仍失败才走原有后处理兜底/报错；cookie 临时文件的删除移入 `finally`，覆盖重试与异常路径。
-- `backend/.../parser/infrastructure/service/YtDlpService.java`
-  - 新增 `externalDownloaderEnabled()`（aria2c 是否可解析到），供上述重试判断。
+- `frontend/src/components/VideoPlayer.vue`：HLS 动态导入由 `import('hls.js')` 改为 `import('hls.js/light')`（官方 light 构建）。
+- `frontend/vite.config.js`：
+  - 新增 `resolve.alias`，把裸包名 `dashjs` 指到 `node_modules/dashjs/dist/modern/esm/dash.mediaplayer.min.js`（绕过 package exports 限制，只引精简包）。
+  - `chunkSizeWarningLimit` 600 → 800，并注释说明 dash.js 官方最小包压缩后仍约 780 kB、且只在播放 `.mpd` 时按需加载。
 
 ## 验证命令与真实结果
 
-- `cd backend; mvn -q clean compile -DskipTests` → Exit Code 0。
-- 对照实验（真实 yt-dlp 2026.11.23 + aria2c 1.37.0，测试链接 `https://www.w3schools.com/html/mov_bbb.mp4`）：
-  - `--downloader <aria2c 全路径> --downloader-args "aria2c:...--no-such-option-xyz"` → `ERROR: aria2c exited with code 28`，exit 1（复现同类失败签名）；
-  - 同参数末尾追加 `--downloader native` → 原生下载器完成，exit 0，文件 788493 字节。
-- 另测 `aria2c -x 16 -s 16 -k 8M --file-allocation=none ...` 直连普通 HTTPS 资源 → exit 0，说明 aria2c 本身与本机证书/网络无问题，失败与具体平台直链有关。
+- `cd frontend; npm run build` → Exit 0，`✓ built in 4.37s`，**不再出现 600 kB 超大分块警告**。
+- 体积对比（同一台机器、同一份依赖，Vite 输出原始字节）：
+  - `vendor-hls`：596.66 kB → **374.05 kB**（gzip 186.66 → 118.99 kB，约 −37%）
+  - `dash.all.min` → `dash.mediaplayer.min`：856.83 kB → **783.52 kB**（gzip 260.95 → 239.03 kB，约 −9%）
+  - 最大 js/css 原始体积前几名：dash 765.2 KB、vendor-hls 365.3 KB、vendor-vue 103.9 KB、FtpDownloader 52.5 KB。
+- dev 态校验（`npx vite --port 5181` + curl）：`VideoPlayer.vue` 模块 200，动态导入被改写成 `/node_modules/.vite/deps/hls__js_light.js` 与 `/node_modules/.vite/deps/dashjs.js`，首页 200，说明 light 构建与 dash 精简包在 dev 下同样生效；校验后已停止该临时 vite 进程。
+- 确认 `hls.light.mjs` 与 `hls.mjs` 一样保留唯一 `default` 导出，`Hls.isSupported/Events` 仍在（`VideoPlayer` 依赖这两个成员）。
 
 ## 遗留事项与未验证边界
 
-- aria2c 自身的错误输出被 yt-dlp 吞掉（stderr 只有空行 + yt-dlp 的 ERROR 行），**根因仍未确证**，只能确认「aria2c 在该 googlevideo 直链上非 0 退出」；兜底后用户可下载成功，但会退回单连接（速度可能下降）。
-- 未做端到端验证：需要登录 cookie 才能复现该视频下载，本机无凭据，实际效果需用户重试一次确认。
-- 在线播放的 merge 路径（`YtDlpService.mergeToFile`）同样默认挂 aria2c，本轮未加同类兜底，若该路径也报 aria2c 失败需按相同思路补。
-- **后端必须重启才生效**：当前 8082 是 IDEA 调试会话（classpath 指向 `backend/target/classes`），`mvn clean compile` 已刷新 class，需在 IDEA 里 Rerun 一次。
-- 未提交 commit。
-
-## 上一轮（已完成）
-
-- `frontend/src/style.css`：`.btn-primary` 改为纯色兜底 `background-color: #EC4899` + 显式 `linear-gradient`，不再依赖 `--tw-gradient-*` 变量链，修复主按钮白底白字不可见。
-- 前端 dev 服务重启于 5173，全新 Chrome profile 强刷验证：主按钮为粉紫渐变、白字可见。
+- **未做真机播放验证**：HLS/DASH 播放需要后端签发票据与实际流，本地没有可用的播放会话，本轮只验证了构建与模块解析；建议实际播一次 HLS（含 CCTV 解密模式）与一次 `.mpd` 确认无回归。
+- `dash.mediaplayer.min.js` 去掉了 DRM 等模块，本项目不播受保护内容，理论上无影响；若后续要播 Widevine 等加密流需改回 `dash.all`。
+- 当前改动在 `release` 分支且**未提交**（本轮用户未要求提交）。
+- 之前几轮的修复（主按钮渐变、aria2c 回退）已在 `release` 并推送到 `github`（`fd1879c`）；后端相关改动仍需在 IDEA 里 Rerun 才生效。
